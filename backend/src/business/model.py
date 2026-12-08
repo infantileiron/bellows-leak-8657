@@ -1,7 +1,55 @@
 import numpy as np
 
 from .repair import plan
-from .selection import CAUSES, MEASUREMENT_SECONDS, frame, learn
+from .selection import CAUSES, MEASUREMENT_SECONDS, frame, learn, posterior
+
+
+REVIEWS_PER_DAY = 12
+QUEUES = ("handoff", "manual_review", "remeasure")
+
+
+def valid_reading(row):
+    return (row["crease_no"] in range(1, 61) and 0 <= row["tear_mm"] <= 100
+            and all(row[field] is None or 0 <= row[field] <= 10000 for field in MEASUREMENT_SECONDS))
+
+
+def fallback(history, candidates, reason):
+    """Never abort a mixed batch. Without trustworthy training data every
+    candidate is still accounted for exactly once: anything missing a reading
+    goes to remeasurement, the rest to manual review."""
+    metrics = {
+        "selected_measurements": None,
+        "training_benches": [],
+        "held_out_benches": [],
+        "held_out_units": 0,
+        "balanced_accuracy": None,
+        "majority_baseline": None,
+        "seconds_saved_per_unit": 0,
+        "history_cause_share": {},
+        "estimated_batch_cause_share": {},
+        "estimated_batch_units": {},
+        "composition_units": len(candidates),
+        "history_units": len(history),
+        "history_units_used": 0,
+        "excluded_history_units": len(history),
+        "handoff_threshold": None,
+        "calibration_error": None,
+        "fallback_reason": reason,
+    }
+    items = []
+    for row in candidates:
+        item = {"case_id": row["case_id"], "base": row["base"], "crease_no": row["crease_no"]}
+        if not valid_reading(row):
+            item.update(action="review_invalid_reading", queue="manual_review")
+        else:
+            missing = [field for field in MEASUREMENT_SECONDS if row[field] is None]
+            if missing:
+                item.update(action="remeasure_all_fields", queue="remeasure", fields_to_measure=missing,
+                            measurement_seconds=sum(MEASUREMENT_SECONDS[field] for field in missing))
+            else:
+                item.update(action="insufficient_history_reference", queue="manual_review")
+        items.append(item)
+    return metrics, items
 
 
 def calculate(rows, options):
@@ -14,36 +62,70 @@ def calculate(rows, options):
     candidates = sorted((row for row in rows if row["cohort"] == "candidate"), key=lambda row: row["case_id"])
     if not candidates:
         raise ValueError("需要至少一台待检相机")
-    for row in rows:
-        if (row["crease_no"] not in range(1, 61) or not 0 <= row["tear_mm"] <= 100
-                or any(row[field] is not None and not 0 <= row[field] <= 10000 for field in MEASUREMENT_SECONDS)):
-            raise ValueError(f"记录 {row['case_id']} 的折脊、针孔尺寸或测项超出物理范围")
-        if row["cohort"] == "history" and row["confirmed_cause"] not in CAUSES:
-            raise ValueError(f"历史记录 {row['case_id']} 缺少拆机根因")
-    estimator, chosen, metrics, low, high, known_bases = learn(history)
+
+    usable_history = [row for row in history
+                      if row["confirmed_cause"] in CAUSES and valid_reading(row)
+                      and all(row[field] is not None for field in MEASUREMENT_SECONDS)]
+    try:
+        estimator, chosen, priors, metrics, low, high, known_bases, threshold = learn(
+            usable_history, candidates, floor)
+    except ValueError as error:
+        metrics, items = fallback(history, candidates, str(error))
+    else:
+        items = disposition(candidates, estimator, chosen, priors, low, high, known_bases, threshold)
+    metrics = {**metrics, "history_units": len(history), "history_units_used": len(usable_history),
+               "excluded_history_units": len(history) - len(usable_history)}
+
+    review = [item for item in items if item["queue"] == "manual_review"]
+    for index, item in enumerate(sorted(review, key=lambda item: (
+            -item.get("confidence", 0.0), item["case_id"]))):
+        item["review_day"] = index // REVIEWS_PER_DAY + 1
+    metrics.update({
+        "queue_counts": {name: sum(1 for item in items if item["queue"] == name) for name in QUEUES},
+        "handoff_stations": {station: sum(1 for item in items if item["queue"] == "handoff" and item.get("station") == station)
+                             for station in sorted({item.get("station") for item in items if item.get("station")})},
+        "review_days": max((item["review_day"] for item in review), default=0),
+        "reviews_per_day": REVIEWS_PER_DAY,
+    })
+    return {"metrics": metrics, "items": items}
+
+
+def disposition(candidates, estimator, chosen, priors, low, high, known_bases, threshold):
     items = []
     for row in candidates:
         item = {"case_id": row["case_id"], "base": row["base"], "crease_no": row["crease_no"]}
+        if not valid_reading(row):
+            item.update(action="review_invalid_reading", queue="manual_review")
+            items.append(item)
+            continue
         missing = [field for field in chosen if row[field] is None]
         if row["base"] not in known_bases:
-            item["action"] = "inspect_unseen_bellows_base"
+            item.update(action="inspect_unseen_bellows_base", queue="manual_review")
+            if missing:
+                item.update(fields_to_measure=missing,
+                            measurement_seconds=sum(MEASUREMENT_SECONDS[field] for field in missing))
         elif missing:
-            item.update(action="remeasure_selected_fields", fields_to_measure=missing,
+            item.update(action="remeasure_selected_fields", queue="remeasure", fields_to_measure=missing,
                         measurement_seconds=sum(MEASUREMENT_SECONDS[field] for field in missing))
         else:
             measured = frame([row], chosen)
             outside = (measured[0] < low) | (measured[0] > high)
             if np.any(outside):
-                item.update(action="confirm_outside_calibration", outside_fields=[field for field, hit in zip(chosen, outside) if hit])
+                outside_fields = [field for field, hit in zip(chosen, outside) if hit]
+                item.update(action="confirm_outside_calibration", queue="remeasure", outside_fields=outside_fields,
+                            fields_to_measure=outside_fields,
+                            measurement_seconds=sum(MEASUREMENT_SECONDS[field] for field in outside_fields))
             else:
-                probabilities = estimator.predict_proba(measured)[0]
+                probabilities = posterior(estimator, priors, measured)[0]
                 highest = int(np.argmax(probabilities))
                 cause = str(estimator.classes_[highest])
                 certainty = float(probabilities[highest])
                 item.update(model_cause=cause, confidence=round(certainty, 5))
-                if certainty >= floor:
-                    item.update(plan(row, cause))
+                if threshold is not None and certainty >= threshold:
+                    item.update(plan(row, cause), queue="handoff")
+                elif threshold is None:
+                    item.update(action="handoff_uncertified", queue="manual_review")
                 else:
-                    item["action"] = "repeat_darkroom_inspection"
+                    item.update(action="repeat_darkroom_inspection", queue="manual_review")
         items.append(item)
-    return {"metrics": metrics, "items": items}
+    return items

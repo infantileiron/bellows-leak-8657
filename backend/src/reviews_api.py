@@ -1,8 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.business.profile import PROFILE
 from src.contracts import ReviewInput
-from src.exports import as_csv
+from src.exports import plan_archive
 from src.reviews import decide, read_review
 from src.runs_api import require_run
 from src.security import identity, require_role
@@ -32,10 +32,24 @@ def review_plan(run_id: str, payload: ReviewInput, actor=Depends(require_role("r
 
 
 @router.get("/{run_id}/export")
-def export_plan(run_id: str, actor=Depends(identity)):
+def export_plan(run_id: str, sheet: str = Query("handoff", pattern=r"^(all|handoff|manual_review|remeasure)$"),
+                actor=Depends(identity)):
     with engine.connect() as conn:
         run = require_run(conn, run_id, succeeded=True)
         review = read_review(conn, run_id)
     if review is None or review["decision"] != "approved":
         raise HTTPException(409, "Approval is required before handoff")
-    return as_csv(run["result"]["items"], f"{JWT_ISSUER}-{run_id[:8]}.csv")
+    if sheet == "all":
+        return plan_archive(run["result"], f"{JWT_ISSUER}-{run_id[:8]}.zip", "all")
+    return plan_archive(run["result"], f"{JWT_ISSUER}-{run_id[:8]}-{sheet}.csv", sheet)
+
+
+@router.get("/{run_id}/handoff")
+def handoff_sheet(run_id: str, actor=Depends(identity)):
+    """The handoff list alone, for the station lead who only starts cameras."""
+    with engine.connect() as conn:
+        run = require_run(conn, run_id, succeeded=True)
+        review = read_review(conn, run_id)
+    if review is None or review["decision"] != "approved":
+        raise HTTPException(409, "Approval is required before handoff")
+    return plan_archive(run["result"], f"{JWT_ISSUER}-{run_id[:8]}-handoff.csv", "handoff")
